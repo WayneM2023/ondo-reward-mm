@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply Ondo paper book retention hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

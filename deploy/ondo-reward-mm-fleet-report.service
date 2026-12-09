@@ -1,0 +1,15 @@
+[Unit]
+Description=Ondo fleet daily reports and retention
+ConditionPathIsDirectory=/var/lib/ondo-mm-fleet/data/fleet
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+User=ondo-mm-fleet
+StateDirectory=ondo-mm-fleet
+WorkingDirectory=/var/lib/ondo-mm-fleet
+ExecStart=/opt/ondo-reward-mm-fleet/.venv/bin/python -m ondo_mm.fleet --directory /var/lib/ondo-mm-fleet/data/fleet maintain --output /var/lib/ondo-mm-fleet/reports
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

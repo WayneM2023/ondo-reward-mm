@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ondo-reward-mm"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6", "websockets>=15,<17", "pandas>=2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+fleet = ["exchange-calendars>=4.9,<5", "pyarrow>=16,<25"]
+
+[project.scripts]
+ondo-mm = "ondo_mm.main:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

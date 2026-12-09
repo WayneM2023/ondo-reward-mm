@@ -1,0 +1,23 @@
+[Unit]
+Description=Ondo eligible markets public collection and paper market making
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=4
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=ondo-mm-fleet
+StateDirectory=ondo-mm-fleet
+WorkingDirectory=/var/lib/ondo-mm-fleet
+ExecStart=/opt/ondo-reward-mm-fleet/.venv/bin/python -m ondo_mm.fleet --config /opt/ondo-reward-mm-fleet/config/strategy.yaml --rewards /opt/ondo-reward-mm-fleet/config/rewards.yaml --directory /var/lib/ondo-mm-fleet/data/fleet run
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

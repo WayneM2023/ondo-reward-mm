@@ -1,0 +1,173 @@
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from ondo_mm.config import Config
+from ondo_mm.market import Book, D, Market, distance, tier_index
+from ondo_mm.paper import Paper
+from ondo_mm.runner import Runner
+from ondo_mm.storage import Store
+
+NOW = datetime(2026, 12, 9, tzinfo=UTC)
+MARKET = Market("BTC-USD.P", D(1), D(".0001"), D(".0002"), ("Crypto",))
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def cfg():
+    return Config(ROOT/"config/strategy.yaml", ROOT/"config/rewards.yaml")
+
+
+def book(now=NOW, bid="49999", ask="50001"):
+    return Book.parse(dict(time=now.isoformat(), bids=[[bid, "1"], ["49980", ".0005"]],
+                           asks=[[ask, "1"], ["50020", ".0005"]]))
+
+
+def setup():
+    events = []
+    paper = Paper(cfg(), MARKET, lambda kind, now, data: events.append((kind, now, data)))
+    paper.tick(NOW, book(), D(50000), None)
+    active = NOW + timedelta(milliseconds=101)
+    paper.tick(active, book(), D(50000), None)
+    return paper, events, active
+
+
+def trade(paper, active, size, price="49980", identifier="a"):
+    when = active + timedelta(milliseconds=5)
+    return paper.trade(dict(id=identifier, aggressor_side="sell", price=price, size=size), when, when, book(), None)
+
+
+def test_boundaries_and_bad_snapshots():
+    thresholds = cfg().thresholds
+    assert [tier_index(D(x), thresholds) for x in ("0", "5", "5.0001", "10", "10.001", "25", "25.1")] == [0, 0, 1, 1, 2, 2, None]
+    assert book().mid == 50000
+    assert len(book().depth(thresholds)) == 6
+    assert cfg().campaign_tier(NOW, MARKET.symbol, D(5)) == 0
+    assert cfg().campaign_tier(cfg().end, MARKET.symbol, D(5)) is None
+    with pytest.raises(ValueError):
+        book(bid="50002")
+
+
+def test_touch_is_not_fill_keep_queue_and_exact_tick():
+    paper, _, active = setup()
+    buy, sell = paper.orders["buy"], paper.orders["sell"]
+    assert (buy.price, sell.price) == (D(49980), D(50020))
+    assert distance(buy.price, book().mid) == 4
+    paper.tick(active + timedelta(seconds=2), book(), book().mid, None)
+    assert paper.orders["buy"] is buy
+    assert trade(paper, active, ".0003") is None
+    fill = trade(paper, active, ".0005", identifier="b")
+    assert fill["quantity"] == D(".0003")
+    assert 0 < buy.remaining < buy.size
+    assert paper.fees == D(".0003") * buy.price * MARKET.maker_fee
+    assert paper.qty == D(".0003")
+
+
+def test_cancel_race_blocks_duplicate_and_counts_pending():
+    paper, _, active = setup()
+    buy = paper.orders["buy"]
+    paper.cancel(buy, active)
+    assert buy.status == "cancel_pending"
+    reserved = paper.capacity("buy", buy.price, book().mid)
+    assert reserved < paper.capacity("buy", buy.price, book().mid, buy)
+    assert trade(paper, active, ".0008")["quantity"] == D(".0003")
+    paper.tick(active + timedelta(milliseconds=20), book(), book().mid, None)
+    assert paper.orders["buy"] is buy
+    assert trade(paper, active + timedelta(milliseconds=150), ".001") is None
+    paper.tick(active + timedelta(milliseconds=150), book(), book().mid, None)
+    assert "buy" not in paper.orders
+
+
+def test_inventory_and_gross_margin_all_fill_scenarios():
+    paper, _, active = setup()
+    paper.qty = D(".0055")
+    paper.entry = D(50000)
+    assert paper.orders["buy"].remaining > paper.capacity("buy", D(49980), D(50000), paper.orders["buy"])
+    paper.tick(active, book(), D(50000), None)
+    assert paper.orders["buy"].status == "cancel_pending"
+    paper.tick(active + timedelta(seconds=2), book(), D(50000), None)
+    for side, sign in (("buy", 1), ("sell", -1)):
+        qty = paper.orders[side].remaining if side in paper.orders else D(0)
+        assert abs(paper.qty + sign * qty) * D(50020) <= D(300)
+    assert (abs(paper.qty) + sum(o.remaining for o in paper.orders.values())) * D(50020) <= 500
+
+
+def test_disconnect_and_stale_clock_cannot_quote(tmp_path):
+    store = Store(tmp_path/"test.db", MARKET.symbol, "paper")
+    runner = Runner(cfg(), MARKET, store)
+    paper, _, _ = setup()
+    runner.paper = paper
+    runner.book = book()
+    runner.connected = True
+    runner.book_received = NOW
+    assert not runner.healthy_book(NOW + timedelta(seconds=10))
+    runner.disconnect("test")
+    assert not runner.paper.orders and runner.book is None and not runner.connected
+    store.close()
+
+
+def test_pnl_reversal_and_funding_sign():
+    paper, _, active = setup()
+    assert trade(paper, active, ".0015")["quantity"] == D(".001")
+    sell = paper.orders["sell"]
+    when = active + timedelta(seconds=1)
+    paper.trade(dict(id="b", aggressor_side="buy", price="50020", size=".0025"),
+                when, when, book(), None)
+    assert paper.qty < 0 and paper.entry == sell.price
+    assert paper.realized == D(".04")
+    interval = when + timedelta(minutes=1)
+    paper.settle(interval, interval, D(".001"), D(50000))
+    funding = paper.funding
+    assert funding > 0
+    paper.settle(interval, interval, D(".001"), D(50000))
+    assert paper.funding == funding
+
+
+def test_snapshot_replaces_old_prices():
+    first = book()
+    second = Book.parse(dict(time=(NOW+timedelta(seconds=1)).isoformat(), bids=[["49995","1"]],
+                             asks=[["50006","1"]]))
+    assert first.bid not in second.bids
+    assert second.bid == 49995 and second.ask == 50006
+
+
+def test_trade_dedup_markout_and_pnl_report(tmp_path):
+    from ondo_mm.report import import_rewards, summaries, write_report
+
+    store = Store(tmp_path/"test.db", MARKET.symbol, "paper")
+    runner = Runner(cfg(), MARKET, store)
+    now = datetime.now(UTC)
+    paper = runner.paper
+    # Seed a valid but non-quoting runner, then test the same public fill twice.
+    runner.connected, runner.book_received = True, now
+    runner.book = book(now)
+    paper.tick(now-timedelta(seconds=2), runner.book, D(50000), None)
+    paper.tick(now-timedelta(seconds=1), runner.book, D(50000), None)
+    runner.sample(now)
+    order = paper.orders["buy"]
+    assert order.status == "cancel_pending"
+    payload = dict(time=now.isoformat(), id="test-print", aggressor_side="sell",
+                   size=".001", price="49980")
+    runner.message("tradesPerps", payload, now)
+    runner.message("tradesPerps", payload, now)
+    assert paper.qty == D(".0005")
+    later = now + timedelta(seconds=1)
+    runner.book, runner.book_received = book(later), later
+    runner.markouts(later)
+    runner.sample(later)
+    daily = summaries(store.db, store.run_id)[0]
+    assert daily["fills"] == 1
+    assert daily["volume_usd"] == D("24.99")
+    assert daily["net_pnl_ex_reward"] == D(".01") - D("24.99")*MARKET.maker_fee
+    assert daily["average_markout_1s_bps"] > 0
+    path = tmp_path/"rewards.csv"
+    path.write_text("market,campaign_id,period_start_utc,period_end_utc,kind,status,claim_status,amount\n"
+                    "BTC-USD.P,test,2026-12-08T00:00:00Z,2026-12-15T00:00:00Z,liquidity_usdc,actual,credited,50\n")
+    import_rewards(store.db, path)
+    import_rewards(store.db, path)
+    assert store.db.execute("SELECT count(*) FROM rewards").fetchone()[0] == 1
+    assert summaries(store.db, store.run_id)[0]["net_pnl_ex_reward"] == daily["net_pnl_ex_reward"]
+    write_report(store.db, store.run_id, tmp_path/"daily")
+    assert (tmp_path/"daily.html").exists()
+    assert (tmp_path/"daily-rewards.csv").exists()
+    store.close()

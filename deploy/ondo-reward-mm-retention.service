@@ -1,0 +1,12 @@
+[Unit]
+Description=Expire old Ondo paper service raw book snapshots
+ConditionPathExists=/var/lib/ondo-reward-mm/data/ondo_mm.db
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/opt/ondo-reward-mm/.venv/bin/python /opt/ondo-reward-mm/deploy/retain_books.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/ondo-reward-mm

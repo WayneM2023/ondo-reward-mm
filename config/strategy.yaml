@@ -1,0 +1,47 @@
+mode: paper
+market: BTC-USD.P
+capital_usd: 1000
+leverage: 1
+strategy:
+  target_distance_bps: 4
+  refresh_lower_bps: 3
+  refresh_upper_bps: 5
+  base_order_size_usd: 100
+  quote_levels: 1
+  post_only: true
+  min_refresh_interval_ms: 1000
+inventory:
+  max_inventory_usd: 300
+  enable_size_skew: true
+risk:
+  max_gross_exposure_usd: 500
+  max_order_notional_usd: 100
+  max_daily_loss_usd: 10
+  max_drawdown_usd: 30
+  min_available_margin_usd: 100
+  max_abs_funding_rate: 0.001
+  max_short_term_move_bps: 100
+  max_external_deviation_bps: 100
+  stale_book_seconds: 8
+  stale_reference_seconds: 20
+  stale_funding_seconds: 120
+  volatility_window_seconds: 30
+  max_consecutive_api_errors: 5
+  kill_switch_file: data/STOP
+  allow_emergency_taker_exit: false
+  self_trade_prevention: true
+  cancel_on_disconnect: true
+  equity_off_hours_enabled: false
+paper:
+  placement_latency_ms: 100
+  cancel_latency_ms: 100
+  min_order_notional_usd: null
+market_data:
+  depth_levels: 100
+  sample_seconds: 1
+  contract_poll_seconds: 60
+  funding_poll_seconds: 15
+  heartbeat_seconds: 25
+logging:
+  level: INFO
+  database: data/ondo_mm.db

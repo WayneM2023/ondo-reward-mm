@@ -1,0 +1,9 @@
+[Unit]
+Description=Publish Ondo fleet UTC reports and enforce hourly retention
+
+[Timer]
+OnCalendar=*-*-* *:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
