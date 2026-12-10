@@ -22,6 +22,8 @@ class Runner:
         self.started = datetime.now(UTC)
         self.connected = False
         self.market_mids = deque()
+        self.trend_mids = deque()
+        self.trend_side = self.trend_until = None
         self.oracle_history = deque()
         self.seen_trades = {}
         self.pending_markouts = []
@@ -96,6 +98,7 @@ class Runner:
             window = float(self.cfg.d("risk", "volatility_window_seconds"))
             while (now - self.market_mids[0][0]).total_seconds() > window:
                 self.market_mids.popleft()
+            self.update_trend(now, book)
             self.markouts(now)
             self.update_paper(now)
         elif channel == "markPricesPerps":
@@ -147,9 +150,30 @@ class Runner:
             elif self.paper and self.fleet:
                 diagnosis("no_fresh_book", None)
 
+    def update_trend(self, now, book):
+        if not self.cfg.trend_trigger or not self.healthy_book(now):
+            return
+        history = self.trend_mids
+        if history and book.time <= history[-1][0]:
+            return
+        history.append((book.time, book.mid))
+        cutoff = book.time - timedelta(seconds=self.cfg.trend_window)
+        while history[0][0] < cutoff:
+            history.popleft()
+        if (book.time - history[0][0]).total_seconds() < self.cfg.trend_window / 2:
+            return
+        anchor = history[0][1]
+        move = (book.mid / anchor - 1) * BPS
+        if abs(move) >= self.cfg.trend_trigger:
+            self.trend_side = "sell" if move > 0 else "buy"
+            self.trend_until = now + timedelta(seconds=self.cfg.trend_hold)
+        elif self.trend_until and now >= self.trend_until:
+            self.trend_side = self.trend_until = None
+
     def update_paper(self, now, allow_placement=True):
         if self.paper and self.book:
-            self.paper.tick(now, self.book, self.mark or self.book.mid, self.reason(now), allow_placement)
+            self.paper.tick(now, self.book, self.mark or self.book.mid, self.reason(now), allow_placement,
+                            trend=self.trend_side)
 
     def markouts(self, now):
         if not self.healthy_book(now):
@@ -227,7 +251,7 @@ class Runner:
                   depth=book.depth(self.cfg.thresholds),
                   **extras))
         stats = {"market": self.market.symbol, "mid": book.mid, "ws": "connected", "risk": reason,
-                 "api_errors": dict(self.api_errors)}
+                 "api_errors": dict(self.api_errors), "trend_paused_side": self.trend_side}
         if self.session_label:
             stats.update(underlying_session=self.session_label(self.market.symbol, now),
                          ondo_is_closed=extras["market_state"], in_price_discovery=self.discovery)
@@ -258,6 +282,7 @@ class Runner:
         self.mark = self.external = self.rate = self.oracle = None
         self.discovery = False
         self.market_mids.clear()
+        self.trend_mids.clear()
         self.previous_liquidity = {}
         self.emit("feed_status", now, {"status": "disconnected", "reason": reason})
         self.store.flush()

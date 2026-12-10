@@ -52,7 +52,7 @@ class Paper:
                   cancel_at=order.cancel_at, status=order.status, post_only=True,
                   cancellation_at=now if order.status == "cancelled" else None, reason=reason))
 
-    def cancel(self, order, now, immediate=False):
+    def cancel(self, order, now, immediate=False, reason=None):
         if immediate or order.status == "placing":
             order.status = "cancelled"
             self.orders.pop(order.side, None)
@@ -61,7 +61,7 @@ class Paper:
             order.cancel_at = now + timedelta(milliseconds=float(self.config.d("paper", "cancel_latency_ms")))
         else:
             return
-        self.log_order(order, now)
+        self.log_order(order, now, reason)
 
     def cancel_all(self, now, immediate=False):
         for order in tuple(self.orders.values()):
@@ -110,7 +110,7 @@ class Paper:
             return ZERO
         return max(ZERO, min(directional, gross_room, margin_room))
 
-    def tick(self, now, book, mark, block_reason, allow_placement=True):
+    def tick(self, now, book, mark, block_reason, allow_placement=True, *, trend=None):
         equity = self.equity(mark)
         if now.date() != self.day:
             self.day = now.date()
@@ -127,31 +127,48 @@ class Paper:
             self.cancel_all(now)
             self.advance(now, book, allow_activation=False, mark=mark)
             return
-        self.advance(now, book, allow_activation=allow_placement, mark=mark)
+        self.advance(now, book, allow_activation=False, mark=mark)
         s = self.config
-        mid = book.mid  # The public paper book excludes all our hypothetical orders.
-        low, high = s.d("strategy", "refresh_lower_bps"), s.d("strategy", "refresh_upper_bps")
-        target = s.d("strategy", "target_distance_bps") / BPS
+        mid = book.mid
+        low = s.d("strategy", "refresh_lower_bps")
+        high = s.d("strategy", "refresh_upper_bps")
+        target = s.d("strategy", "target_distance_bps")
         ratio = self.qty * mark / s.d("inventory", "max_inventory_usd")
+        price_skew = min(D(1), max(-D(1), ratio)) * s.inventory_price_skew
         for side, sign in (("buy", D(1)), ("sell", D(-1))):
             order = self.orders.get(side)
+            if trend and (side == trend or sign * self.qty >= 0):
+                if order:
+                    self.cancel(order, now, reason="one_way_pause")
+                continue
+            reduction_limit = abs(self.qty) if trend else None
+            offset = sign * price_skew
+            side_low = min(high, max(low, low + offset))
+            side_high = min(high, max(low, high + offset))
+            side_target = min(side_high, max(side_low, target + offset))
             if order:
                 if (order.remaining > self.capacity(side, order.price, mark, order)
-                        or not low <= distance(order.price, mid) <= high):
-                    self.cancel(order, now)
+                        or (reduction_limit is not None and order.remaining > reduction_limit)
+                        or not side_low <= distance(order.price, mid) <= side_high):
+                    self.cancel(order, now, reason="quote_outside_policy")
                 continue
             if not allow_placement:
                 continue
             last = self.last_place.get(side)
             if last and (now - last).total_seconds() * 1000 < float(s.d("strategy", "min_refresh_interval_ms")):
                 continue
-            price = round_step(mid * (1 - sign * target), self.market.tick,
-                               ROUND_FLOOR if sign > 0 else ROUND_CEILING)
-            if price <= 0 or self.crossing(side, price, book) or not low <= distance(price, mid) <= high:
+            rounding = ROUND_FLOOR if sign > 0 else ROUND_CEILING
+            price = round_step(mid * (1 - sign * side_target / BPS), self.market.tick, rounding)
+            if offset and distance(price, mid) > side_high:
+                inward = ROUND_CEILING if sign > 0 else ROUND_FLOOR
+                price = round_step(mid * (1 - sign * side_high / BPS), self.market.tick, inward)
+            if price <= 0 or self.crossing(side, price, book) or not side_low <= distance(price, mid) <= side_high:
                 continue
             skew = max(ZERO, 1 - sign * ratio) if s.raw["inventory"]["enable_size_skew"] else D(1)
             size = min(s.d("strategy", "base_order_size_usd") * skew / price,
                        s.d("risk", "max_order_notional_usd") / price, self.capacity(side, price, mark))
+            if reduction_limit is not None:
+                size = min(size, reduction_limit)
             size = round_step(size, self.market.lot)
             if (size <= 0 or size < (self.market.min_size or ZERO) or
                     size * price < max(s.minimum, self.market.min_notional or ZERO)):
@@ -161,6 +178,7 @@ class Paper:
             self.orders[side] = order
             self.last_place[side] = now
             self.log_order(order, now)
+        self.advance(now, book, allow_activation=allow_placement, mark=mark)
 
     def trade(self, trade, when, received, book: Book, external, diagnose=None):
         side = {"buy": "sell", "sell": "buy"}.get(trade["aggressor_side"])

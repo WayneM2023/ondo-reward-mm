@@ -10,9 +10,14 @@ strategy:
   quote_levels: 1
   post_only: true
   min_refresh_interval_ms: 1000
+  one_way_pause:
+    trigger_bps: 25
+    window_seconds: 30
+    hold_seconds: 15
 inventory:
   max_inventory_usd: 300
   enable_size_skew: true
+  price_skew_bps: 1.5
 risk:
   max_gross_exposure_usd: 500
   max_order_notional_usd: 100

@@ -38,6 +38,14 @@ class Config:
             for key in keys:
                 if self.d(group, key) <= 0:
                     raise ValueError(f"{group}.{key} must be positive")
+        self.inventory_price_skew = decimal(self.raw["inventory"].get("price_skew_bps", 0))
+        trend = self.raw["strategy"].get("one_way_pause", {})
+        self.trend_trigger = decimal(trend.get("trigger_bps", 0))
+        self.trend_window = float(decimal(trend.get("window_seconds", 30)))
+        self.trend_hold = float(decimal(trend.get("hold_seconds", 15)))
+        if (self.inventory_price_skew < 0 or self.trend_trigger < 0
+                or not 0 < self.trend_window < float("inf") or not 0 < self.trend_hold < float("inf")):
+            raise ValueError("invalid inventory price skew or one-way pause settings")
         if self.capital <= 0 or decimal(self.raw["leverage"]) < 1:
             raise ValueError("invalid capital or leverage")
         if self.raw["risk"]["cancel_on_disconnect"] is not True or self.raw["risk"]["self_trade_prevention"] is not True:

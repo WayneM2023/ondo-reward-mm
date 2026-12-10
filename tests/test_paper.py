@@ -171,3 +171,58 @@ def test_trade_dedup_markout_and_pnl_report(tmp_path):
     assert (tmp_path/"daily.html").exists()
     assert (tmp_path/"daily-rewards.csv").exists()
     store.close()
+
+
+@pytest.mark.parametrize(("position", "buy", "sell"), [
+    (".004", D(49975), D(50015)),
+    ("-.004", D(49985), D(50025)),
+])
+def test_inventory_price_skew_moves_quotes_toward_reduction(position, buy, sell):
+    paper = Paper(cfg(), MARKET, lambda *args: None)
+    paper.qty, paper.entry = D(position), D(50000)
+    paper.tick(NOW, book(), D(50000), None)
+    assert paper.orders["buy"].price == buy
+    assert paper.orders["sell"].price == sell
+
+
+@pytest.mark.parametrize(("trend", "opposite", "position"), [
+    ("buy", "sell", ".001"),
+    ("sell", "buy", "-.001"),
+])
+def test_trend_cancels_add_side_and_caps_reduction(trend, opposite, position):
+    paper, events, active = setup()
+    paper.qty, paper.entry = D(position), D(50000)
+    paper.tick(active, book(), D(50000), None, trend=trend)
+    assert paper.orders[trend].status == "cancel_pending"
+    assert any(data.get("reason") == "one_way_pause" for _, _, data in events)
+    assert paper.orders[opposite].status == "cancel_pending"
+    later = active + timedelta(seconds=2)
+    paper.tick(later, book(), D(50000), None, trend=trend)
+    assert set(paper.orders) == {opposite}
+    assert paper.orders[opposite].size == abs(paper.qty)
+    paper.tick(later + timedelta(milliseconds=110), book(), D(50000), None, trend=trend)
+    assert paper.orders[opposite].status == "resting"
+
+
+def test_trend_requires_fresh_history_and_holds_until_cooldown(tmp_path):
+    store = Store(tmp_path / "trend.db", MARKET.symbol, "paper")
+    runner = Runner(cfg(), MARKET, store)
+    runner.connected = True
+
+    def observe(seconds, mid, lag=0):
+        now = NOW + timedelta(seconds=seconds)
+        runner.book = Book.parse(dict(time=(now - timedelta(seconds=lag)).isoformat(),
+                                      bids=[[str(mid - 1), "1"]], asks=[[str(mid + 1), "1"]]))
+        runner.book_received = now
+        runner.update_trend(now, runner.book)
+
+    observe(0, 50000)
+    observe(10, 49800, lag=9)
+    assert runner.trend_side is None
+    observe(15, 49800)
+    assert runner.trend_side == "buy"
+    observe(25, 50000)
+    assert runner.trend_side == "buy"
+    observe(30, 50000)
+    assert runner.trend_side is None
+    store.close()
