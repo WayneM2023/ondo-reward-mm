@@ -75,7 +75,8 @@ async def serve(cfg, store, mode, duration, notifier):
     started = False
     try:
         market = await asyncio.to_thread(market_details, store.market)
-        runner = Runner(cfg, market, store, paper=mode == "paper", notifier=notifier)
+        runner = Runner(cfg, market, store, paper=mode == "paper", notifier=notifier,
+                        allow_equity_quotes=mode == "paper")
         loop = asyncio.get_running_loop()
         task = asyncio.create_task(runner.run(duration))
         # Windows event loops do not implement add_signal_handler. Ctrl+C still

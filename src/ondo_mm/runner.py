@@ -333,7 +333,10 @@ class Runner:
         stamp = Path("data") / "digest_at"
         if claim_digest(stamp, now, notifier.interval):
             image = render_mm(Path("data"))
-            notifier.send_photo(image)
+            notifier.send_photo(
+                image,
+                caption="做市算法 paper。BTC、CRCL、NVDA、MU 纸面做市：中间价外 4bp，有仓只减仓，不利 12bp 平仓。这是模拟，不是实盘。",
+            )
 
     def disconnect(self, reason):
         was_connected = self.connected

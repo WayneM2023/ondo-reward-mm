@@ -232,13 +232,13 @@ def _fee_bps(amount, notional):
     return f" ({abs(D(amount)) / D(notional) * D(10000):.2f} bp)"
 
 
-def render_mm(root: Path):
+def render_mm(root: Path, *, title="做市算法 paper", notes=None, pairs=None):
     import sqlite3
     from io import BytesIO
     from PIL import Image, ImageDraw, ImageFont
 
     books = []
-    for label, path in market_dbs(root):
+    for label, path in (pairs if pairs is not None else market_dbs(root)):
         with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5) as db:
             books.append(_mm_book(db, label))
     if not books:
@@ -277,14 +277,21 @@ def render_mm(root: Path):
         for row in rows:
             widest = max(widest, probe.textlength(row[index], font=body_font))
         columns.append(int(widest) + 28)
-    note = "只看当前这轮做市。没成交且没有持仓的市场不列盈亏。"
-    width = max(sum(columns), int(probe.textlength(note, font=body_font)) + 8)
+    if notes is None:
+        notes = (
+            "做市算法 paper。这是模拟，不是实盘。",
+            "BTC、CRCL、NVDA、MU。中间价外 4bp，有仓只减仓，不利 12bp 平仓。",
+            "只看当前这轮。没成交且没有持仓的市场不列盈亏。",
+        )
+    width = max(sum(columns), max(int(probe.textlength(line, font=body_font)) for line in notes) + 8)
     row_h = 48
-    image = Image.new("RGB", (width + 56, 22 + 46 + 36 + 16 + row_h * (len(rows) + 1) + 28), background)
+    table_y = 68 + 30 * len(notes) + 12
+    image = Image.new("RGB", (width + 56, table_y + row_h * (len(rows) + 1) + 28), background)
     draw = ImageDraw.Draw(image)
-    draw.text((28, 22), "做市算法", font=title_font, fill=white)
-    draw.text((28, 68), note, font=body_font, fill=gray)
-    y = 112
+    draw.text((28, 22), title, font=title_font, fill=white)
+    for index, note in enumerate(notes):
+        draw.text((28, 68 + 30 * index), note, font=body_font, fill=gray)
+    y = table_y
     x = 28
     for index, name in enumerate(header):
         draw.text((x + 8, y + 10), name, font=body_font, fill=gold)
@@ -304,6 +311,84 @@ def render_mm(root: Path):
                 color = white
             draw.text((x + 8, y + 12), text, font=body_font, fill=color)
             x += columns[index]
+        y += row_h
+        draw.line((28, y, 28 + width, y), fill=line, width=1)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def render_live(snapshot):
+    """Circle subaccount card. snapshot comes from the local live log."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw, ImageFont
+
+    font_path = next(path for path in (
+        Path(r"C:\Windows\Fonts\msyh.ttc"),
+        Path(r"C:\Windows\Fonts\msyhbd.ttc"),
+        Path(r"C:\Windows\Fonts\simhei.ttf"),
+    ) if path.is_file())
+    title_font = ImageFont.truetype(str(font_path), 34)
+    body_font = ImageFont.truetype(str(font_path), 22)
+    background, gold, line = (18, 18, 18), (212, 176, 109), (58, 58, 58)
+    pink, green, white, gray = (255, 107, 138), (61, 214, 140), (232, 232, 232), (160, 160, 160)
+    margin = D(str(snapshot["margin"]))
+    pnl = margin - D(50)
+    qty = D(str(snapshot["qty"]))
+    if qty > 0:
+        position = f"多 {format(qty, 'f').rstrip('0').rstrip('.')}"
+    elif qty < 0:
+        position = f"空 {format(abs(qty), 'f').rstrip('0').rstrip('.')}"
+    else:
+        position = "空仓"
+    if qty != 0 and snapshot.get("entry"):
+        position += f" @ {_price(snapshot['entry'])}"
+    quotes = snapshot.get("orders") or []
+    if quotes:
+        working = "  ".join(
+            f"{'买' if order['side'] == 'buy' else '卖'} {order['size']} @ {order['price']}"
+            + (" 只减仓" if order.get("reduceOnly") else "")
+            for order in quotes
+        )
+    else:
+        working = "无"
+    notes = (
+        "做市算法 实盘。Circle 子账户，只做 CRCL。这是实盘，不是 paper。",
+        "每笔 0.3 股，中间价外 4bp，有仓只减仓，不利 12bp 平仓。",
+        f"日志 {snapshot.get('updated') or '—'} 北京时间。{snapshot.get('status') or ''}",
+    )
+    rows = (
+        ("保证金", _money(margin)),
+        ("相对 50 美元", _money(pnl, signed=True)),
+        ("中间价", _price(snapshot.get("mid"))),
+        ("持仓", position),
+        ("挂单", working),
+    )
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    label_w = max(int(probe.textlength(name, font=body_font)) for name, _ in rows) + 36
+    value_w = max(int(probe.textlength(value, font=body_font)) for _, value in rows) + 36
+    width = max(label_w + value_w, max(int(probe.textlength(note, font=body_font)) for note in notes) + 8)
+    row_h = 48
+    table_y = 68 + 30 * len(notes) + 12
+    image = Image.new("RGB", (width + 56, table_y + row_h * (len(rows) + 1) + 28), background)
+    draw = ImageDraw.Draw(image)
+    draw.text((28, 22), "做市算法 实盘", font=title_font, fill=white)
+    for index, note in enumerate(notes):
+        draw.text((28, 68 + 30 * index), note, font=body_font, fill=gray)
+    y = table_y
+    draw.text((36, y + 10), "项目", font=body_font, fill=gold)
+    draw.text((28 + label_w + 8, y + 10), "数值", font=body_font, fill=gold)
+    y += row_h
+    draw.line((28, y, 28 + width, y), fill=line, width=2)
+    for name, value in rows:
+        if value.startswith("+"):
+            color = green
+        elif value.startswith("-"):
+            color = pink
+        else:
+            color = white
+        draw.text((36, y + 12), name, font=body_font, fill=white)
+        draw.text((28 + label_w + 8, y + 12), value, font=body_font, fill=color)
         y += row_h
         draw.line((28, y, 28 + width, y), fill=line, width=1)
     output = BytesIO()

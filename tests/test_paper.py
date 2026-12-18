@@ -244,6 +244,75 @@ def test_favorable_trend_keeps_the_exit():
     assert paper.orders["sell"].remaining <= paper.qty
 
 
+def test_exit_stays_on_entry_when_the_mid_moves():
+    paper, _, active = setup()
+    paper.config.exit_edge_bps = D(8)
+    paper.qty, paper.entry = D(".002"), D(50000)
+    placed = active + timedelta(seconds=1.2)
+    paper.tick(placed, book(), D(50000), None)
+    paper.tick(placed + timedelta(milliseconds=110), book(), D(50000), None)
+    assert set(paper.orders) == {"sell"}
+    assert paper.orders["sell"].price == D(50040)
+    later = placed + timedelta(seconds=2)
+
+    def snap(when, bid, ask):
+        return Book.parse(dict(time=when.isoformat(), bids=[[bid, "1"]], asks=[[ask, "1"]]))
+
+    moved = snap(later, "50010", "50012")
+    paper.tick(later, moved, moved.mid, None)
+    paper.tick(later + timedelta(milliseconds=110), moved, moved.mid, None)
+    assert paper.orders["sell"].price == D(50040)
+    hot_at = later + timedelta(seconds=2)
+    hot = snap(hot_at, "50050", "50052")
+    paper.tick(hot_at, hot, hot.mid, None)
+    paper.tick(hot_at + timedelta(milliseconds=110), hot, hot.mid, None)
+    assert "sell" not in paper.orders
+
+
+def test_volatility_replaces_the_fixed_distance():
+    paper, _, active = setup()
+    paper.config.vol_quote = True
+    paper.config.vol_window = 180
+    paper.config.vol_min = D(8)
+    paper.config.vol_max = D(40)
+    paper.config.vol_stop_multiple = D(2)
+    paper.config.shift_enabled = False
+    paper.mid_history.append((active - timedelta(seconds=120), D(50000)))
+    _, _, target, quote_mid = paper._levels(active, D(50100))
+    assert D("19.9") < target < D("20")
+    assert quote_mid == D(50100)
+    assert paper.exit_edge_live == target
+    assert paper._adverse_limit() == max(paper.config.max_adverse_bps, target * 2)
+
+
+def test_shift_moves_the_reference_down_after_a_drop():
+    paper, _, active = setup()
+    paper.config.vol_quote = True
+    paper.config.shift_enabled = True
+    paper.config.vol_window = 180
+    paper.config.vol_min = D(8)
+    paper.config.vol_max = D(40)
+    paper.config.vol_stop_multiple = D(0)
+    paper.mid_history.append((active - timedelta(seconds=120), D(50200)))
+    _, _, _, quote_mid = paper._levels(active, D(50000))
+    assert quote_mid < D(50000)
+
+
+def test_v2_quotes_ten_bp_and_one_lot():
+    crcl = Market("CRCL-USD.P", D("0.01"), D("0.1"), D("0.0002"), ("Equity",))
+    config = Config(ROOT / "config/strategy-crcl-v2.yaml", ROOT / "config/rewards.yaml")
+    assert config.exit_edge_bps == 8 and config.max_adverse_bps == 12
+    now = NOW
+    snap = Book.parse(dict(time=now.isoformat(), bids=[["40.00", "20"], ["39.90", "20"]],
+                           asks=[["40.02", "20"], ["40.12", "20"]]))
+    paper = Paper(config, crcl, lambda *args: None)
+    paper.tick(now, snap, snap.mid, None)
+    paper.tick(now + timedelta(milliseconds=110), snap, snap.mid, None)
+    buy, sell = paper.orders["buy"], paper.orders["sell"]
+    assert (buy.price, sell.price) == (D("39.97"), D("40.05"))
+    assert buy.remaining == sell.remaining == D("0.3")
+
+
 def test_adverse_stop_flattens_at_the_touch_then_waits():
     events = []
     paper = Paper(cfg(), MARKET, lambda kind, now, data: events.append((kind, now, data)))

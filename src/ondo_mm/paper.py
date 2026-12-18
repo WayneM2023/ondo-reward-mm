@@ -1,4 +1,5 @@
 """Single-market, one-level maker simulation. Public trades drive fills."""
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
@@ -11,6 +12,28 @@ ZERO = D(0)
 
 def round_step(value: Decimal, step: Decimal, rounding=ROUND_FLOOR) -> Decimal:
     return (value / step).to_integral_value(rounding=rounding) * step
+
+
+def quote_price(mid, side, low, high, target, tick):
+    """Pick the tick inside the band. One cent can jump a 4bp-wide band."""
+    sign = D(1) if side == "buy" else D(-1)
+    rounding = ROUND_FLOOR if sign > 0 else ROUND_CEILING
+    price = round_step(mid * (1 - sign * target / BPS), tick, rounding)
+    for _ in range(6):
+        if price <= 0:
+            return None
+        gap = distance(price, mid)
+        if low <= gap <= high:
+            return price
+        step = tick if (side == "buy") == (gap > high) else -tick
+        nxt = price + step
+        if nxt <= 0:
+            return None
+        nxt_gap = distance(nxt, mid)
+        if (gap > high and nxt_gap < low) or (gap < low and nxt_gap > high):
+            return None
+        price = nxt
+    return None
 
 
 @dataclass
@@ -39,6 +62,8 @@ class Paper:
         self.positions = []
         self.settlement_ids = set()
         self.cooldown_until = None
+        self.mid_history = deque()
+        self.exit_edge_live = None
 
     def unrealized(self, mark):
         return self.qty * (mark - self.entry)
@@ -132,16 +157,14 @@ class Paper:
             self.cancel_all(now)
             self.advance(now, book, allow_activation=False, mark=mark)
             return
-        if self.config.max_adverse_bps and self._adverse_bps(mark) >= self.config.max_adverse_bps:
+        low, high, target, quote_mid = self._levels(now, book.mid)
+        if self._adverse_limit() and self._adverse_bps(mark) >= self._adverse_limit():
             self._force_exit(now, book)
             self.advance(now, book, allow_activation=False, mark=mark)
             return
         self.advance(now, book, allow_activation=False, mark=mark)
         s = self.config
         mid = book.mid
-        low = s.d("strategy", "refresh_lower_bps")
-        high = s.d("strategy", "refresh_upper_bps")
-        target = s.d("strategy", "target_distance_bps")
         ratio = self.qty * mark / s.d("inventory", "max_inventory_usd")
         price_skew = min(D(1), max(-D(1), ratio)) * s.inventory_price_skew
         reduce_only = self.qty != 0
@@ -157,6 +180,9 @@ class Paper:
                 if order:
                     self.cancel(order, now, reason="inventory_reduce_only")
                 continue
+            if reducing and s.exit_edge_bps > 0:
+                self._quote_anchored_exit(now, book, mark, side, allow_placement)
+                continue
             reduction_limit = abs(self.qty) if trend or reduce_only else None
             offset = sign * price_skew
             side_low = min(high, max(low, low + offset))
@@ -165,7 +191,7 @@ class Paper:
             if order:
                 if (order.remaining > self.capacity(side, order.price, mark, order)
                         or (reduction_limit is not None and order.remaining > reduction_limit)
-                        or not side_low <= distance(order.price, mid) <= side_high):
+                        or not side_low <= distance(order.price, quote_mid) <= side_high):
                     self.cancel(order, now, reason="quote_outside_policy")
                 continue
             if not allow_placement:
@@ -173,19 +199,13 @@ class Paper:
             last = self.last_place.get(side)
             if last and (now - last).total_seconds() * 1000 < float(s.d("strategy", "min_refresh_interval_ms")):
                 continue
-            rounding = ROUND_FLOOR if sign > 0 else ROUND_CEILING
-            price = round_step(mid * (1 - sign * side_target / BPS), self.market.tick, rounding)
-            if offset and distance(price, mid) > side_high:
-                inward = ROUND_CEILING if sign > 0 else ROUND_FLOOR
-                price = round_step(mid * (1 - sign * side_high / BPS), self.market.tick, inward)
+            price = quote_price(quote_mid, side, side_low, side_high, side_target, self.market.tick)
             spread_bps = (book.ask - book.bid) / mid * BPS
-            if price <= 0 or self.crossing(side, price, book) or not side_low <= distance(price, mid) <= side_high:
-                if price <= 0:
-                    skip_reason = "non_positive_price"
-                elif self.crossing(side, price, book):
-                    skip_reason = "spread_would_cross"
-                else:
+            if price is None or self.crossing(side, price, book):
+                if price is None:
                     skip_reason = "outside_quote_band"
+                else:
+                    skip_reason = "spread_would_cross"
                 self.emit("quote_skip", now, dict(
                     side=side, reason=skip_reason, spread_bps=spread_bps, bid=book.bid, ask=book.ask,
                     mid=mid, target_bps=side_target))
@@ -240,6 +260,100 @@ class Paper:
                                      order=order, trade_id=trade["id"], log_at=received)
         skip("filled")
         return result
+
+    def _quote_anchored_exit(self, now, book, mark, side, allow_placement):
+        """Rest the flatten at entry ± exit_edge_bps. A new mid does not give the fill back."""
+        sign = D(1) if side == "buy" else D(-1)
+        rounding = ROUND_FLOOR if side == "buy" else ROUND_CEILING
+        edge = self.exit_edge_live or self.config.exit_edge_bps
+        price = round_step(
+            self.entry * (1 - sign * edge / BPS), self.market.tick, rounding)
+        order = self.orders.get(side)
+        if price <= 0 or self.crossing(side, price, book):
+            if order:
+                self.cancel(order, now, reason="exit_would_cross")
+            return
+        if order:
+            if order.price != price or order.remaining > abs(self.qty):
+                self.cancel(order, now, reason="exit_reprice")
+            return
+        if not allow_placement:
+            return
+        last = self.last_place.get(side)
+        if last and (now - last).total_seconds() * 1000 < float(self.config.d("strategy", "min_refresh_interval_ms")):
+            return
+        size = round_step(min(abs(self.qty), self.capacity(side, price, mark)), self.market.lot)
+        if size <= 0 or size < (self.market.min_size or ZERO):
+            return
+        minimum = max(self.config.minimum, self.market.min_notional or ZERO)
+        if minimum and size * price < minimum:
+            return
+        active_at = now + timedelta(milliseconds=float(self.config.d("paper", "placement_latency_ms")))
+        order = Order(uuid4().hex, side, price, size, size, now, active_at)
+        self.orders[side] = order
+        self.last_place[side] = now
+        self.log_order(order, now)
+
+    def _levels(self, now, mid):
+        """Quote band. Volatility mode replaces the fixed distance; a shift moves the reference."""
+        low = self.config.d("strategy", "refresh_lower_bps")
+        high = self.config.d("strategy", "refresh_upper_bps")
+        target = self.config.d("strategy", "target_distance_bps")
+        quote_mid = mid
+        if mid > 0 and (self.config.vol_quote or self.config.shift_enabled):
+            self._remember_mid(now, mid)
+            span = self._span_bps()
+            move = self._move_bps()
+            if self.config.vol_quote and span is not None:
+                target = min(self.config.vol_max, max(self.config.vol_min, span))
+                low = max(self.config.vol_min, target - D(4))
+                high = target + D(4)
+                if low > target:
+                    low = target
+                if high < target:
+                    high = target
+            if self.config.shift_enabled and span is not None and move is not None:
+                cap = span / D(2)
+                shift = min(cap, max(-cap, move))
+                quote_mid = mid * (1 + shift / BPS)
+        if self.qty == 0 and self.config.vol_quote:
+            self.exit_edge_live = target
+        return low, high, target, quote_mid
+
+    def _remember_mid(self, now, mid):
+        history = self.mid_history
+        if history and now <= history[-1][0]:
+            return
+        history.append((now, mid))
+        cutoff = now - timedelta(seconds=self.config.vol_window)
+        while history and history[0][0] < cutoff:
+            history.popleft()
+
+    def _span_bps(self):
+        history = self.mid_history
+        if len(history) < 2:
+            return None
+        if (history[-1][0] - history[0][0]).total_seconds() < self.config.vol_window / 3:
+            return None
+        last = history[-1][1]
+        if last <= 0:
+            return None
+        prices = [price for _, price in history]
+        return (max(prices) - min(prices)) / last * BPS
+
+    def _move_bps(self):
+        history = self.mid_history
+        if len(history) < 2 or history[0][1] <= 0:
+            return None
+        return (history[-1][1] / history[0][1] - 1) * BPS
+
+    def _adverse_limit(self):
+        limit = self.config.max_adverse_bps
+        edge = self.exit_edge_live
+        if self.config.vol_stop_multiple and edge:
+            scaled = edge * self.config.vol_stop_multiple
+            limit = scaled if limit <= 0 else max(limit, scaled)
+        return limit
 
     def _adverse_bps(self, mark):
         if self.qty == 0 or self.entry == 0 or not mark:

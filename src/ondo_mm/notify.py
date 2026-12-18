@@ -60,11 +60,18 @@ class TelegramNotify:
 
     def send_photo(self, image, wait=False, caption=""):
         if not self.enabled:
-            return
-        worker = threading.Thread(target=self._post_photo, args=(image, caption), daemon=True)
+            return False
+        result = {}
+
+        def run():
+            result["ok"] = self._post_photo(image, caption)
+
+        worker = threading.Thread(target=run, daemon=True)
         worker.start()
         if wait:
             worker.join(timeout=20)
+            return result.get("ok", False)
+        return True
 
     def _post(self, text):
         # Log only the error type. urllib includes the bot token in the URL.
@@ -142,8 +149,11 @@ class TelegramNotify:
             response = conn.getresponse()
             response.read()
             if response.status != 200:
-                log.warning("telegram notify failed")
+                log.warning("telegram photo status %s", response.status)
+                return False
+            return True
         except (OSError, TimeoutError, ValueError):
             log.warning("telegram notify failed")
+            return False
         finally:
             conn.close()

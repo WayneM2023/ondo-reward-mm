@@ -16,7 +16,7 @@ class Capture:
     def send(self, text, wait=False):
         self.messages.append(text)
 
-    def send_photo(self, image, wait=False):
+    def send_photo(self, image, wait=False, caption=""):
         self.messages.append(image)
 
 

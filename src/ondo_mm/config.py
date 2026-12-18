@@ -40,13 +40,24 @@ class Config:
                     raise ValueError(f"{group}.{key} must be positive")
         self.inventory_price_skew = decimal(self.raw["inventory"].get("price_skew_bps", 0))
         self.max_adverse_bps = decimal(self.raw["inventory"].get("max_adverse_bps", 0))
+        self.exit_edge_bps = decimal(self.raw["strategy"].get("exit_edge_bps", 0))
+        vol = s.get("vol_quote") or {}
+        self.vol_quote = bool(vol.get("enabled", False))
+        self.vol_window = float(decimal(vol.get("window_seconds", 180)))
+        self.vol_min = decimal(vol.get("min_bps", 8))
+        self.vol_max = decimal(vol.get("max_bps", 40))
+        self.vol_stop_multiple = decimal(vol.get("stop_multiple", 0))
+        shift = s.get("reference_shift") or {}
+        self.shift_enabled = bool(shift.get("enabled", False))
         trend = self.raw["strategy"].get("one_way_pause", {})
         self.trend_trigger = decimal(trend.get("trigger_bps", 0))
         self.trend_window = float(decimal(trend.get("window_seconds", 30)))
         self.trend_hold = float(decimal(trend.get("hold_seconds", 15)))
-        if (self.inventory_price_skew < 0 or self.max_adverse_bps < 0 or self.trend_trigger < 0
+        if (self.inventory_price_skew < 0 or self.max_adverse_bps < 0 or self.exit_edge_bps < 0
+                or self.trend_trigger < 0 or self.vol_min <= 0 or self.vol_max < self.vol_min
+                or self.vol_stop_multiple < 0 or not 0 < self.vol_window < float("inf")
                 or not 0 < self.trend_window < float("inf") or not 0 < self.trend_hold < float("inf")):
-            raise ValueError("invalid inventory price skew, adverse stop, or one-way pause settings")
+            raise ValueError("invalid inventory price skew, exit edge, volatility quote, or one-way pause settings")
         if self.capital <= 0 or decimal(self.raw["leverage"]) < 1:
             raise ValueError("invalid capital or leverage")
         if self.raw["risk"]["cancel_on_disconnect"] is not True or self.raw["risk"]["self_trade_prevention"] is not True:
